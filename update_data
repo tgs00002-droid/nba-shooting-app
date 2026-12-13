@@ -1,0 +1,378 @@
+
+import time
+import re
+import argparse
+from pathlib import Path
+from datetime import datetime, timezone
+
+import pandas as pd
+
+from nba_api.stats.endpoints import (
+    LeagueDashPlayerStats,
+    LeagueDashPlayerShotLocations
+)
+
+# =====================================================
+# SETTINGS
+# =====================================================
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+
+DATA_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+API_TIMEOUT = 30
+
+MAX_RETRIES = 3
+
+# =====================================================
+# NBA API HEADERS
+# =====================================================
+
+HEADERS = {
+    "Host": "stats.nba.com",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": "https://www.nba.com",
+    "Referer": "https://www.nba.com/"
+}
+
+
+# =====================================================
+# SEASON DETECTION
+# =====================================================
+
+def get_current_season():
+
+    today = datetime.now(timezone.utc)
+
+    year = today.year
+
+    if today.month < 10:
+        year -= 1
+
+    return f"{year}-{str(year + 1)[-2:]}"
+
+
+# =====================================================
+# COLUMN NORMALIZATION
+# =====================================================
+
+def normalize_column(column):
+
+    if isinstance(column, tuple):
+
+        column = "_".join(
+
+            str(part)
+
+            for part in column
+
+            if pd.notna(part)
+
+            and str(part).strip()
+
+            and not str(part).startswith("Unnamed")
+
+        )
+
+    column = str(column).upper().strip()
+
+    return re.sub(
+        r"[^A-Z0-9]+",
+        "_",
+        column
+    ).strip("_")
+
+
+# =====================================================
+# API RETRIES
+# =====================================================
+
+def call_api(fetch_function):
+
+    last_error = None
+
+    for attempt in range(MAX_RETRIES):
+
+        try:
+
+            print(
+                f"API attempt "
+                f"{attempt + 1}/{MAX_RETRIES}"
+            )
+
+            df = fetch_function()
+
+            if df.empty:
+                raise ValueError(
+                    "NBA API returned an empty dataset."
+                )
+
+            return df
+
+        except Exception as error:
+
+            last_error = error
+
+            print(f"API error: {error}")
+
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(5 * (attempt + 1))
+
+    raise last_error
+
+
+# =====================================================
+# SAVE CSV SAFELY
+# =====================================================
+
+def save_csv(df, dataset, season, season_type):
+
+    safe_type = season_type.lower().replace(" ", "_")
+
+    file_path = DATA_DIR / (
+        f"{dataset}_{season}_{safe_type}.csv"
+    )
+
+    df = df.copy()
+
+    df["DATA_UPDATED_AT"] = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    temp_path = file_path.with_suffix(".tmp")
+
+    df.to_csv(
+        temp_path,
+        index=False
+    )
+
+    # Replace existing data only after a successful write
+    temp_path.replace(file_path)
+
+    print(
+        f"Saved {len(df)} rows to {file_path}"
+    )
+
+
+# =====================================================
+# DOWNLOAD PLAYER STATISTICS
+# =====================================================
+
+def download_player_stats(season, season_type):
+
+    print(
+        f"Downloading player statistics: "
+        f"{season} {season_type}"
+    )
+
+    def fetch():
+
+        return LeagueDashPlayerStats(
+
+            season=season,
+
+            season_type_all_star=season_type,
+
+            per_mode_detailed="PerGame",
+
+            headers=HEADERS,
+
+            timeout=API_TIMEOUT
+
+        ).get_data_frames()[0]
+
+    df = call_api(fetch)
+
+    df.columns = [
+        normalize_column(col)
+        for col in df.columns
+    ]
+
+    required = {
+        "PLAYER_ID", "PLAYER_NAME",
+        "TEAM_ABBREVIATION", "GP", "MIN",
+        "PTS", "FGM", "FGA", "FG_PCT",
+        "FG3M", "FG3A", "FG3_PCT",
+        "FTM", "FTA", "FT_PCT"
+    }
+
+    if not required.issubset(df.columns):
+
+        raise ValueError(
+            f"Missing columns: "
+            f"{required - set(df.columns)}"
+        )
+
+    save_csv(
+        df,
+        "player_stats",
+        season,
+        season_type
+    )
+
+
+# =====================================================
+# DOWNLOAD SHOOTING ZONES
+# =====================================================
+
+def download_shot_zones(season, season_type):
+
+    print(
+        f"Downloading shooting zones: "
+        f"{season} {season_type}"
+    )
+
+    def fetch():
+
+        return LeagueDashPlayerShotLocations(
+
+            season=season,
+
+            season_type_all_star=season_type,
+
+            distance_range="By Zone",
+
+            per_mode_detailed="PerGame",
+
+            headers=HEADERS,
+
+            timeout=API_TIMEOUT
+
+        ).get_data_frames()[0]
+
+    df = call_api(fetch)
+
+    df.columns = [
+        normalize_column(col)
+        for col in df.columns
+    ]
+
+    for col in df.columns:
+
+        if col.endswith("PLAYER_ID"):
+
+            df = df.rename(
+                columns={col: "PLAYER_ID"}
+            )
+
+            break
+
+    required = {
+        "PLAYER_ID",
+        "RESTRICTED_AREA_FGM",
+        "RESTRICTED_AREA_FGA"
+    }
+
+    if not required.issubset(df.columns):
+
+        raise ValueError(
+            f"Unexpected zone columns: "
+            f"{df.columns.tolist()}"
+        )
+
+    save_csv(
+        df,
+        "shot_zones",
+        season,
+        season_type
+    )
+
+
+# =====================================================
+# MAIN UPDATE FUNCTION
+# =====================================================
+
+def main():
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--season",
+        default=get_current_season()
+    )
+
+    parser.add_argument(
+        "--season-type",
+        default="Regular Season",
+        choices=["Regular Season", "Playoffs"]
+    )
+
+    args = parser.parse_args()
+
+    season = args.season
+
+    season_type = args.season_type
+
+    errors = []
+
+    print("=" * 60)
+
+    print("NBA DATA UPDATE STARTED")
+
+    print(f"Season: {season}")
+
+    print(f"Season type: {season_type}")
+
+    print("=" * 60)
+
+    try:
+
+        download_player_stats(
+            season,
+            season_type
+        )
+
+    except Exception as error:
+
+        errors.append(
+            f"Player statistics: {error}"
+        )
+
+    time.sleep(3)
+
+    try:
+
+        download_shot_zones(
+            season,
+            season_type
+        )
+
+    except Exception as error:
+
+        errors.append(
+            f"Shooting zones: {error}"
+        )
+
+    if errors:
+
+        print("Some downloads failed.")
+
+        for error in errors:
+            print(error)
+
+        print(
+            "Existing CSV files were preserved "
+            "for failed downloads."
+        )
+
+        raise SystemExit(1)
+
+    print("=" * 60)
+
+    print("NBA DATA UPDATE COMPLETE")
+
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+
+    main()
