@@ -1,16 +1,11 @@
 
-import time
-import re
 from pathlib import Path
+import re
 
 import streamlit as st
 import pandas as pd
 import numpy as np
 
-from nba_api.stats.endpoints import (
-    LeagueDashPlayerStats,
-    LeagueDashPlayerShotLocations
-)
 from nba_api.stats.static import teams
 
 # =====================================================
@@ -18,12 +13,8 @@ from nba_api.stats.static import teams
 # =====================================================
 
 TARGET_SEASON = "2026-27"
-CACHE_TTL_SECONDS = 86400
-API_TIMEOUT = 10
-MAX_RETRIES = 2
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 st.set_page_config(
     page_title="NBA Shooting Analytics",
@@ -32,7 +23,7 @@ st.set_page_config(
 )
 
 # =====================================================
-# TEAM LOGOS
+# TEAM LOGOS AND HEADSHOTS
 # =====================================================
 
 TEAM_LOGOS = {
@@ -58,10 +49,19 @@ def get_headshot(player_id):
 # =====================================================
 
 def safe_divide(a, b):
+
     if pd.isna(a) or pd.isna(b) or b <= 0:
         return np.nan
 
     return a / b
+
+
+def format_pct(value):
+
+    if pd.isna(value):
+        return "N/A"
+
+    return f"{value:.1%}"
 
 
 def fg_color(value):
@@ -78,141 +78,72 @@ def fg_color(value):
     return "background-color: #69db7c; color: black"
 
 
-def format_pct(value):
-
-    if pd.isna(value):
-        return "N/A"
-
-    return f"{value:.1%}"
-
-
 def normalize_column(column):
-
-    if isinstance(column, tuple):
-
-        column = "_".join(
-            str(part)
-            for part in column
-            if pd.notna(part)
-            and str(part).strip()
-            and not str(part).startswith("Unnamed")
-        )
 
     column = str(column).upper().strip()
 
-    column = re.sub(r"[^A-Z0-9]+", "_", column)
-
-    return column.strip("_")
-
-
-# =====================================================
-# API RETRIES
-# =====================================================
-
-def nba_call_with_retries(fn):
-
-    last_error = None
-
-    for attempt in range(MAX_RETRIES):
-
-        try:
-
-            result = fn()
-
-            if result.empty:
-                raise ValueError("NBA API returned no data.")
-
-            return result
-
-        except Exception as error:
-
-            last_error = error
-
-            if attempt < MAX_RETRIES - 1:
-                time.sleep(1)
-
-    raise last_error
+    return re.sub(
+        r"[^A-Z0-9]+",
+        "_",
+        column
+    ).strip("_")
 
 
-# =====================================================
-# BACKUP DATA SYSTEM
-# =====================================================
+def get_file_path(dataset, season, season_type):
 
-def get_backup_path(dataset, season, season_type):
-
-    safe_type = season_type.lower().replace(" ", "_")
+    season_type = season_type.lower().replace(" ", "_")
 
     return DATA_DIR / (
-        f"{dataset}_{season}_{safe_type}.csv"
+        f"{dataset}_{season}_{season_type}.csv"
     )
 
 
-def load_with_backup(fetch_function, backup_path):
+# =====================================================
+# FAST LOCAL CSV LOADING
+# =====================================================
 
-    try:
+@st.cache_data(show_spinner=False)
+def read_csv_file(file_path, modified_time):
 
-        df = nba_call_with_retries(fetch_function)
+    return pd.read_csv(file_path)
 
-        updated_at = pd.Timestamp.now(
-            tz="UTC"
-        ).isoformat()
 
-        try:
-            df.to_csv(backup_path, index=False)
-        except OSError:
-            pass
+def load_csv(dataset, season, season_type):
 
-        return df, "NBA API", updated_at
+    file_path = get_file_path(
+        dataset,
+        season,
+        season_type
+    )
 
-    except Exception as error:
+    if not file_path.exists():
+        return None
 
-        if backup_path.exists():
-
-            df = pd.read_csv(backup_path)
-
-            updated_at = pd.Timestamp(
-                backup_path.stat().st_mtime,
-                unit="s",
-                tz="UTC"
-            ).isoformat()
-
-            return df, "Saved CSV backup", updated_at
-
-        raise RuntimeError(
-            "NBA.com did not respond and no saved "
-            f"backup exists. Details: {error}"
-        ) from error
+    return read_csv_file(
+        str(file_path),
+        file_path.stat().st_mtime
+    )
 
 
 # =====================================================
-# LOAD MAIN PLAYER STATISTICS
+# LOAD PLAYER STATISTICS
 # =====================================================
 
-@st.cache_data(
-    ttl=CACHE_TTL_SECONDS,
-    show_spinner=False
-)
 def load_main_stats(season, season_type):
 
-    backup_path = get_backup_path(
+    stats = load_csv(
         "player_stats",
         season,
         season_type
     )
 
-    def fetch():
+    if stats is None:
+        return None
 
-        return LeagueDashPlayerStats(
-            season=season,
-            season_type_all_star=season_type,
-            per_mode_detailed="PerGame",
-            timeout=API_TIMEOUT
-        ).get_data_frames()[0]
-
-    stats, source, updated_at = load_with_backup(
-        fetch,
-        backup_path
-    )
+    stats.columns = [
+        normalize_column(c)
+        for c in stats.columns
+    ]
 
     numeric_columns = [
         "PLAYER_ID",
@@ -230,21 +161,45 @@ def load_main_stats(season, season_type):
         "FT_PCT"
     ]
 
-    for column in numeric_columns:
+    required = numeric_columns + [
+        "PLAYER_NAME",
+        "TEAM_ABBREVIATION"
+    ]
 
-        if column in stats.columns:
+    missing = [
+        col for col in required
+        if col not in stats.columns
+    ]
 
-            stats[column] = pd.to_numeric(
-                stats[column],
-                errors="coerce"
-            )
+    if missing:
+        raise ValueError(
+            f"Missing CSV columns: {missing}"
+        )
 
-    # Effective field goal percentage
+    for col in numeric_columns:
+
+        stats[col] = pd.to_numeric(
+            stats[col],
+            errors="coerce"
+        )
+
+    stats["FG2M"] = (
+        stats["FGM"] - stats["FG3M"]
+    )
+
+    stats["FG2A"] = (
+        stats["FGA"] - stats["FG3A"]
+    )
+
+    stats["FG2_PCT"] = (
+        stats["FG2M"] /
+        stats["FG2A"].replace(0, np.nan)
+    )
+
     stats["EFG_PCT"] = (
         stats["FGM"] + 0.5 * stats["FG3M"]
     ) / stats["FGA"].replace(0, np.nan)
 
-    # Estimated true shooting percentage
     stats["TS_PCT"] = stats["PTS"] / (
         2 * (
             stats["FGA"] +
@@ -252,99 +207,64 @@ def load_main_stats(season, season_type):
         )
     ).replace(0, np.nan)
 
-    # Two-point shooting
-    stats["FG2M"] = stats["FGM"] - stats["FG3M"]
-
-    stats["FG2A"] = stats["FGA"] - stats["FG3A"]
-
-    stats["FG2_PCT"] = (
-        stats["FG2M"] /
-        stats["FG2A"].replace(0, np.nan)
-    )
-
-    # Three-point attempt rate
     stats["THREE_POINT_RATE"] = (
         stats["FG3A"] /
         stats["FGA"].replace(0, np.nan)
     )
 
-    # Free throw attempt rate
     stats["FREE_THROW_RATE"] = (
         stats["FTA"] /
         stats["FGA"].replace(0, np.nan)
     )
 
-    return stats, source, updated_at
+    return stats
 
 
 # =====================================================
-# LOAD SHOOTING ZONE DATA
+# LOAD SHOOTING ZONES
 # =====================================================
 
-@st.cache_data(
-    ttl=CACHE_TTL_SECONDS,
-    show_spinner=False
-)
 def load_shot_data(season, season_type):
 
-    backup_path = get_backup_path(
+    df = load_csv(
         "shot_zones",
         season,
         season_type
     )
 
-    def fetch():
-
-        df = LeagueDashPlayerShotLocations(
-            season=season,
-            season_type_all_star=season_type,
-            distance_range="By Zone",
-            per_mode_detailed="PerGame",
-            timeout=API_TIMEOUT
-        ).get_data_frames()[0]
-
-        df.columns = [
-            normalize_column(column)
-            for column in df.columns
-        ]
-
-        return df
-
-    df, source, updated_at = load_with_backup(
-        fetch,
-        backup_path
-    )
+    if df is None:
+        return None
 
     df.columns = [
-        normalize_column(column)
-        for column in df.columns
+        normalize_column(c)
+        for c in df.columns
     ]
 
-    for column in df.columns:
+    for col in df.columns:
 
-        if column.endswith("PLAYER_ID"):
+        if col.endswith("PLAYER_ID"):
 
             df = df.rename(
-                columns={column: "PLAYER_ID"}
+                columns={col: "PLAYER_ID"}
             )
 
             break
 
-    for column in df.columns:
+    for col in df.columns:
 
         if (
-            column.endswith("_FGM")
-            or column.endswith("_FGA")
-            or column.endswith("_FG_PCT")
-            or column == "PLAYER_ID"
+            col.endswith("_FGM")
+            or col.endswith("_FGA")
+            or col.endswith("_FG_PCT")
+            or col == "PLAYER_ID"
         ):
 
-            df[column] = pd.to_numeric(
-                df[column],
+            df[col] = pd.to_numeric(
+                df[col],
                 errors="coerce"
             )
 
-    return df, source, updated_at
+    return df
 
 
 # =====================================================
@@ -355,25 +275,19 @@ def create_zone_dataframe(shot_row, player):
 
     zones = [
         ("Restricted Area", "RESTRICTED_AREA", 2),
-
         (
             "In The Paint (Non-RA)",
             "IN_THE_PAINT_NON_RA",
             2
         ),
-
         ("Mid-Range", "MID_RANGE", 2),
-
         ("Left Corner 3", "LEFT_CORNER_3", 3),
-
         ("Right Corner 3", "RIGHT_CORNER_3", 3),
-
         (
             "Above the Break 3",
             "ABOVE_THE_BREAK_3",
             3
         ),
-
         ("Backcourt", "BACKCOURT", 3)
     ]
 
@@ -385,25 +299,15 @@ def create_zone_dataframe(shot_row, player):
 
         fga_col = f"{zone_key}_FGA"
 
-        # Match normalized NBA API headers
-        fgm_matches = [
-            col for col in shot_row.index
-            if col == fgm_col
-            or col.endswith("_" + fgm_col)
-        ]
-
-        fga_matches = [
-            col for col in shot_row.index
-            if col == fga_col
-            or col.endswith("_" + fga_col)
-        ]
-
-        if not fgm_matches or not fga_matches:
+        if fgm_col not in shot_row.index:
             continue
 
-        fgm = shot_row[fgm_matches[0]]
+        if fga_col not in shot_row.index:
+            continue
 
-        fga = shot_row[fga_matches[0]]
+        fgm = shot_row[fgm_col]
+
+        fga = shot_row[fga_col]
 
         points = fgm * shot_value
 
@@ -465,7 +369,7 @@ def create_zone_dataframe(shot_row, player):
 
 
 # =====================================================
-# CUSTOM DASHBOARD CSS
+# DASHBOARD DESIGN
 # =====================================================
 
 st.markdown(
@@ -495,6 +399,23 @@ st.markdown(
 
 
 # =====================================================
+# AVAILABLE SEASONS
+# =====================================================
+
+available_seasons = sorted({
+
+    file.name.replace(
+        "player_stats_", ""
+    ).split("_")[0]
+
+    for file in DATA_DIR.glob(
+        "player_stats_*.csv"
+    )
+
+}, reverse=True)
+
+
+# =====================================================
 # SIDEBAR
 # =====================================================
 
@@ -502,30 +423,35 @@ with st.sidebar:
 
     st.header("🏀 Dashboard Filters")
 
-    seasons = [
-        "2026-27",
-        "2025-26",
-        "2024-25",
-        "2023-24",
-        "2022-23",
-        "2021-22",
-        "2020-21",
-        "2019-20",
-        "2018-19",
-        "2017-18",
-        "2016-17",
-        "2015-16"
+    season_options = available_seasons or [
+        TARGET_SEASON
     ]
 
     season = st.selectbox(
         "NBA Season",
-        seasons,
-        index=seasons.index(TARGET_SEASON)
+        season_options
     )
+
+    available_types = [
+
+        season_type
+
+        for season_type in [
+            "Regular Season",
+            "Playoffs"
+        ]
+
+        if get_file_path(
+            "player_stats",
+            season,
+            season_type
+        ).exists()
+
+    ]
 
     season_type = st.selectbox(
         "Season Type",
-        ["Regular Season", "Playoffs"]
+        available_types or ["Regular Season"]
     )
 
     min_games = st.slider(
@@ -536,22 +462,19 @@ with st.sidebar:
     )
 
     if st.button(
-        "🔄 Refresh Data",
+        "🔄 Reload Saved Data",
         use_container_width=True
     ):
 
-        load_main_stats.clear()
-        load_shot_data.clear()
+        st.cache_data.clear()
 
         st.rerun()
 
     st.divider()
 
-    st.caption("Data cache: 24 hours")
+    st.caption("Data source: Saved NBA CSV files")
 
-    st.caption("API timeout: 10 seconds")
-
-    st.caption("Maximum API attempts: 2")
+    st.caption("No live NBA API requests")
 
 
 # =====================================================
@@ -562,82 +485,63 @@ st.title("🏀 NBA Shooting Analytics")
 
 st.caption(
     f"{season} {season_type} | "
-    "NBA.com | Per-game statistics"
+    "NBA.com statistics | Per-game averages"
 )
 
 
 # =====================================================
-# LOAD PLAYER STATISTICS
+# LOAD DATA
 # =====================================================
 
 try:
 
-    with st.spinner(
-        "Retrieving NBA player statistics..."
-    ):
-
-        stats, source, updated_at = load_main_stats(
-            season,
-            season_type
-        )
+    stats = load_main_stats(
+        season,
+        season_type
+    )
 
 except Exception as error:
 
     st.error(
-        "NBA.com is currently unavailable "
-        "or did not return data."
+        f"Unable to read player statistics: {error}"
     )
+
+    st.stop()
+
+
+if stats is None or stats.empty:
 
     st.warning(
-        "The dashboard could not retrieve live "
-        "statistics and has no saved backup "
-        "for this season."
+        "No saved NBA statistics are available "
+        "for this season yet."
     )
-
-    with st.expander("Technical error details"):
-
-        st.code(str(error))
 
     st.info(
-        "Try another season or refresh later. "
-        "If this continues on Streamlit Cloud, "
-        "upload locally downloaded NBA CSV files "
-        "to the GitHub data folder."
+        "Run update_data.py and upload the generated "
+        "data folder to GitHub."
+    )
+
+    st.code(
+        "python update_data.py",
+        language="bash"
     )
 
     st.stop()
 
 
-if stats.empty:
+st.success("NBA statistics loaded successfully.")
 
-    st.warning(
-        "No player statistics are available "
-        "for this season."
+
+if "DATA_UPDATED_AT" in stats.columns:
+
+    st.caption(
+        "Last data collection: "
+        f"{stats['DATA_UPDATED_AT'].iloc[0]}"
     )
-
-    st.stop()
-
-
-if source == "Saved CSV backup":
-
-    st.warning(
-        "NBA.com is unavailable. "
-        "Displaying previously saved statistics."
-    )
-
-else:
-
-    st.success("NBA player statistics loaded.")
-
-
-st.caption(
-    f"Source: {source} | "
-    f"Data retrieved or saved: {updated_at}"
-)
 
 
 # =====================================================
-# FILTER PLAYERS
+# TEAM AND PLAYER FILTERS
 # =====================================================
 
 filtered_stats = stats[
@@ -675,9 +579,7 @@ with st.sidebar:
 
     if not player_options:
 
-        st.warning(
-            "No players match your filters."
-        )
+        st.warning("No players match your filters.")
 
         st.stop()
 
@@ -695,7 +597,8 @@ with st.sidebar:
 
 
 player = filtered_stats[
-    filtered_stats["PLAYER_NAME"] == selected_player
+    filtered_stats["PLAYER_NAME"]
+    == selected_player
 ].iloc[0]
 
 
@@ -708,16 +611,16 @@ team = player["TEAM_ABBREVIATION"]
 # PLAYER PROFILE
 # =====================================================
 
-col1, col2, col3 = st.columns([1, 3, 1])
+c1, c2, c3 = st.columns([1, 3, 1])
 
-with col1:
+with c1:
 
     st.image(
         get_headshot(player_id),
         width=200
     )
 
-with col2:
+with c2:
 
     st.header(selected_player)
 
@@ -731,20 +634,16 @@ with col2:
         f"Minutes Per Game: {player['MIN']:.1f}"
     )
 
-with col3:
+with c3:
 
     logo = get_team_logo(team)
 
     if logo:
-
-        st.image(
-            logo,
-            width=120
-        )
+        st.image(logo, width=120)
 
 
 # =====================================================
-# KEY PERFORMANCE METRICS
+# PLAYER METRICS
 # =====================================================
 
 st.divider()
@@ -785,10 +684,6 @@ k6.metric(
 # =====================================================
 # DASHBOARD NAVIGATION
 # =====================================================
-
-# Radio navigation prevents unnecessary API requests.
-# Unlike traditional Streamlit tabs, only the selected
-# section below is executed.
 
 page = st.radio(
     "Dashboard Section",
@@ -842,57 +737,57 @@ if page == "📊 Shooting Overview":
 
     })
 
-    styled_overview = overview.style.format({
-
-        "Made": "{:.1f}",
-
-        "Attempts": "{:.1f}",
-
-        "Percentage": "{:.1%}"
-
-    }, na_rep="")
-
     st.dataframe(
-        styled_overview,
+        overview.style.format({
+
+            "Made": "{:.1f}",
+
+            "Attempts": "{:.1f}",
+
+            "Percentage": "{:.1%}"
+
+        }, na_rep=""),
+
         use_container_width=True,
+
         hide_index=True
     )
 
-    c1, c2 = st.columns(2)
+    chart1, chart2 = st.columns(2)
 
-    with c1:
+    with chart1:
 
         st.subheader("Shooting Efficiency (%)")
 
-        efficiency_chart = overview.set_index(
-            "Shot Type"
-        )[["Percentage"]] * 100
+        st.bar_chart(
+            overview.set_index(
+                "Shot Type"
+            )["Percentage"] * 100
+        )
 
-        st.bar_chart(efficiency_chart)
-
-    with c2:
+    with chart2:
 
         st.subheader("Shooting Volume")
 
-        volume_chart = overview[
-            overview["Shot Type"] != "Field Goals"
-        ].set_index("Shot Type")[
-            ["Made", "Attempts"]
-        ]
-
-        st.bar_chart(volume_chart)
+        st.bar_chart(
+            overview[
+                overview["Shot Type"] != "Field Goals"
+            ].set_index(
+                "Shot Type"
+            )[["Made", "Attempts"]]
+        )
 
     st.subheader("Advanced Shooting Metrics")
 
     a1, a2, a3, a4 = st.columns(4)
 
     a1.metric(
-        "2PT%",
+        "Two Point %",
         format_pct(player["FG2_PCT"])
     )
 
     a2.metric(
-        "3PT Attempt Rate",
+        "Three Point Attempt Rate",
         format_pct(player["THREE_POINT_RATE"])
     )
 
@@ -901,17 +796,13 @@ if page == "📊 Shooting Overview":
         format_pct(player["FREE_THROW_RATE"])
     )
 
-    field_goal_points = (
-        2 * player["FGM"] + player["FG3M"]
-    )
-
     points_per_shot = safe_divide(
-        field_goal_points,
+        2 * player["FGM"] + player["FG3M"],
         player["FGA"]
     )
 
     a4.metric(
-        "Points Per Field Goal Attempt",
+        "Points Per Shot",
         (
             f"{points_per_shot:.2f}"
             if pd.notna(points_per_shot)
@@ -922,10 +813,7 @@ if page == "📊 Shooting Overview":
     st.download_button(
         "Download Player Statistics",
         data=overview.to_csv(index=False),
-        file_name=(
-            f"{selected_player.replace(' ', '_')}"
-            f"_{season}_shooting.csv"
-        ),
+        file_name=f"{player_id}_{season}_shooting.csv",
         mime="text/csv"
     )
 
@@ -938,196 +826,134 @@ elif page == "🎯 Zone Breakdown":
 
     st.subheader("Shooting by Court Zone")
 
-    try:
+    shot_data = load_shot_data(
+        season,
+        season_type
+    )
 
-        with st.spinner(
-            "Retrieving shooting zone statistics..."
-        ):
+    if shot_data is None:
 
-            shot_data, shot_source, shot_updated = (
-                load_shot_data(
-                    season,
-                    season_type
-                )
-            )
-
-        st.caption(
-            f"Source: {shot_source} | "
-            f"Data retrieved or saved: {shot_updated}"
+        st.warning(
+            "Shooting zone data has not been "
+            "downloaded for this season."
         )
 
-        if shot_source == "Saved CSV backup":
+    elif "PLAYER_ID" not in shot_data.columns:
+
+        st.error(
+            "PLAYER_ID is missing from the zone file."
+        )
+
+        st.write(shot_data.columns.tolist())
+
+    else:
+
+        player_shots = shot_data[
+            shot_data["PLAYER_ID"] == player_id
+        ]
+
+        if player_shots.empty:
 
             st.warning(
-                "Displaying saved shooting zone data."
+                "No shooting zone data for this player."
             )
-
-        if "PLAYER_ID" not in shot_data.columns:
-
-            st.error(
-                "Player ID column was not found."
-            )
-
-            with st.expander("Available API columns"):
-
-                st.write(
-                    shot_data.columns.tolist()
-                )
 
         else:
 
-            player_shots = shot_data[
-                shot_data["PLAYER_ID"] == player_id
+            df_zone = create_zone_dataframe(
+                player_shots.iloc[0],
+                player
+            )
+
+            styled = df_zone.style.map(
+                fg_color,
+                subset=["FG%"]
+            ).format({
+
+                "FGM": "{:.1f}",
+
+                "FGA": "{:.1f}",
+
+                "FG%": "{:.1%}",
+
+                "PTS": "{:.1f}",
+
+                "PTS/shot": "{:.2f}",
+
+                "Shot Share": "{:.1%}",
+
+                "FTM": "{:.1f}",
+
+                "FTA": "{:.1f}",
+
+                "FT%": "{:.1%}"
+
+            }, na_rep="")
+
+            st.dataframe(
+                styled,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.caption(
+                "🔴 Below 30% | "
+                "🟡 30–39.9% | "
+                "🟢 40% and above"
+            )
+
+            zone_chart = df_zone[
+                df_zone["Zone"] != "Free Throws"
             ]
 
-            if player_shots.empty:
+            if not zone_chart.empty:
 
-                st.warning(
-                    "No zone data available "
-                    "for this player."
-                )
+                z1, z2 = st.columns(2)
 
-            else:
-
-                df_zone = create_zone_dataframe(
-                    player_shots.iloc[0],
-                    player
-                )
-
-                styled = df_zone.style
-
-                if hasattr(styled, "map"):
-
-                    styled = styled.map(
-                        fg_color,
-                        subset=["FG%"]
-                    )
-
-                else:
-
-                    styled = styled.applymap(
-                        fg_color,
-                        subset=["FG%"]
-                    )
-
-                styled = styled.format({
-
-                    "FGM": "{:.1f}",
-
-                    "FGA": "{:.1f}",
-
-                    "FG%": "{:.1%}",
-
-                    "PTS": "{:.1f}",
-
-                    "PTS/shot": "{:.2f}",
-
-                    "Shot Share": "{:.1%}",
-
-                    "FTM": "{:.1f}",
-
-                    "FTA": "{:.1f}",
-
-                    "FT%": "{:.1%}"
-
-                }, na_rep="")
-
-                st.dataframe(
-                    styled,
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                st.caption(
-                    "🔴 Below 30% | "
-                    "🟡 30–39.9% | "
-                    "🟢 40% and above"
-                )
-
-                zone_chart = df_zone[
-                    df_zone["Zone"] != "Free Throws"
-                ].copy()
-
-                if not zone_chart.empty:
-
-                    c1, c2 = st.columns(2)
-
-                    with c1:
-
-                        st.subheader(
-                            "Shot Distribution (%)"
-                        )
-
-                        st.bar_chart(
-                            zone_chart.set_index(
-                                "Zone"
-                            )["Shot Share"] * 100
-                        )
-
-                    with c2:
-
-                        st.subheader(
-                            "Points Per Shot"
-                        )
-
-                        st.bar_chart(
-                            zone_chart.set_index(
-                                "Zone"
-                            )["PTS/shot"]
-                        )
+                with z1:
 
                     st.subheader(
-                        "Field Goal Percentage by Zone"
+                        "Shot Distribution (%)"
                     )
 
                     st.bar_chart(
                         zone_chart.set_index(
                             "Zone"
-                        )["FG%"] * 100
+                        )["Shot Share"] * 100
                     )
 
-                else:
+                with z2:
 
-                    st.warning(
-                        "NBA shooting zone columns "
-                        "could not be matched."
+                    st.subheader("Points Per Shot")
+
+                    st.bar_chart(
+                        zone_chart.set_index(
+                            "Zone"
+                        )["PTS/shot"]
                     )
 
-                st.download_button(
-                    "Download Zone Statistics",
-                    data=df_zone.to_csv(index=False),
-                    file_name=(
-                        f"{selected_player.replace(' ', '_')}"
-                        f"_{season}_zones.csv"
-                    ),
-                    mime="text/csv"
+                st.subheader(
+                    "Field Goal Percentage by Zone"
                 )
 
-                with st.expander(
-                    "Debug NBA API Columns"
-                ):
+                st.bar_chart(
+                    zone_chart.set_index(
+                        "Zone"
+                    )["FG%"] * 100
+                )
 
-                    st.write(
-                        shot_data.columns.tolist()
-                    )
+            else:
 
-    except Exception as error:
+                st.warning(
+                    "No matching field goal zone columns."
+                )
 
-        st.error(
-            "Shooting zone data is currently "
-            "unavailable."
-        )
-
-        st.info(
-            "You can still use the Shooting Overview "
-            "and League Leaderboard sections."
-        )
-
-        with st.expander(
-            "Technical error details"
-        ):
-
-            st.code(str(error))
+            st.download_button(
+                "Download Zone Statistics",
+                data=df_zone.to_csv(index=False),
+                file_name=f"{player_id}_{season}_zones.csv",
+                mime="text/csv"
+            )
 
 
 # =====================================================
@@ -1154,24 +980,22 @@ elif page == "🏆 League Leaderboard":
 
         "True Shooting Percentage": "TS_PCT",
 
-        "Three Pointers Made": "FG3M",
-
-        "Field Goals Made": "FGM"
+        "Three Pointers Made": "FG3M"
 
     }
 
-    c1, c2, c3 = st.columns(3)
+    l1, l2, l3 = st.columns(3)
 
-    with c1:
+    with l1:
 
         sort_metric = st.selectbox(
             "Rank Players By",
             list(sort_options.keys())
         )
 
-    with c2:
+    with l2:
 
-        minimum_attempts = st.slider(
+        min_attempts = st.slider(
             "Minimum Relevant Attempts Per Game",
             0.0,
             25.0,
@@ -1179,15 +1003,15 @@ elif page == "🏆 League Leaderboard":
             step=0.5
         )
 
-    with c3:
+    with l3:
 
-        number_players = st.selectbox(
+        top_n = st.selectbox(
             "Number of Players",
             [10, 25, 50, 100, 200, 500],
             index=2
         )
 
-    selected_metric = sort_options[sort_metric]
+    metric = sort_options[sort_metric]
 
     attempt_column = {
 
@@ -1199,21 +1023,21 @@ elif page == "🏆 League Leaderboard":
 
         "FT_PCT": "FTA"
 
-    }.get(selected_metric, "FGA")
+    }.get(metric, "FGA")
 
     leaderboard = filtered_stats[
         filtered_stats[attempt_column]
-        >= minimum_attempts
+        >= min_attempts
     ].copy()
 
     leaderboard = leaderboard.dropna(
-        subset=[selected_metric]
+        subset=[metric]
     )
 
     leaderboard = leaderboard.sort_values(
-        selected_metric,
+        metric,
         ascending=False
-    ).head(number_players)
+    ).head(top_n)
 
     leaderboard = leaderboard[[
 
@@ -1306,9 +1130,7 @@ elif page == "🏆 League Leaderboard":
     st.download_button(
         "Download NBA Leaderboard",
         data=leaderboard.to_csv(),
-        file_name=(
-            f"NBA_{season}_leaderboard.csv"
-        ),
+        file_name=f"NBA_{season}_leaderboard.csv",
         mime="text/csv"
     )
 
@@ -1321,6 +1143,6 @@ st.divider()
 
 st.caption(
     "NBA Shooting Analytics | "
-    "Data Source: NBA.com | "
-    "Built with Python, Pandas and Streamlit"
+    "Data Source: NBA.com saved statistics | "
+    "Built with Python and Streamlit"
 )
